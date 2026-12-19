@@ -1,52 +1,97 @@
-import type { ChatMode, ChatResponse, Order, ProductListResponse } from "./types";
+import type { ChatMode, ChatResponse, CreateOrderPayload, Order, ProductListResponse, ProductQuery } from "./types";
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000";
+export const API_BASE_URL = (process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000").replace(/\/+$/, "");
+export const ALL_CATEGORIES = "Tất cả";
+const REQUEST_TIMEOUT_MS = 60_000;
 
-async function request<T>(path: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    ...options,
-    headers: {
-      "Content-Type": "application/json",
-      ...(options?.headers || {})
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+/** Lấy câu thông báo dễ đọc từ body lỗi của FastAPI ({"detail": "..."} hoặc danh sách lỗi 422). */
+export function errorMessageFrom(body: unknown, status: number): string {
+  if (body && typeof body === "object" && "detail" in body) {
+    const detail = (body as { detail: unknown }).detail;
+    if (typeof detail === "string" && detail.trim()) return detail;
+    if (Array.isArray(detail)) {
+      const messages = detail
+        .map((item) => (item && typeof item === "object" && "msg" in item ? String((item as { msg: unknown }).msg) : ""))
+        .filter(Boolean);
+      if (messages.length) return messages.join("; ");
     }
-  });
+  }
+  if (status === 429) return "Bạn thao tác hơi nhanh, thử lại sau ít giây nhé.";
+  if (status >= 500) return "Máy chủ đang gặp sự cố, thử lại sau nhé.";
+  return `Yêu cầu thất bại (mã ${status})`;
+}
 
-  if (!response.ok) {
-    const detail = await response.text();
-    throw new Error(detail || `Request failed with status ${response.status}`);
+async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      ...options,
+      signal,
+      headers: {
+        ...(options.body ? { "Content-Type": "application/json" } : {}),
+        ...options.headers
+      }
+    });
+  } catch (error) {
+    if (options.signal?.aborted) throw error;
+    if (timeout.aborted) throw new ApiError("Máy chủ phản hồi quá lâu, thử lại sau nhé.", 0);
+    throw new ApiError(`Không kết nối được tới máy chủ (${API_BASE_URL}).`, 0);
   }
 
-  return response.json() as Promise<T>;
+  if (!response.ok) {
+    let body: unknown = null;
+    try {
+      body = await response.json();
+    } catch {
+      // body không phải JSON
+    }
+    throw new ApiError(errorMessageFrom(body, response.status), response.status);
+  }
+
+  return (await response.json()) as T;
 }
 
-export function getProducts(search: string, category: string) {
+export function productQueryString({ search, category, maxPrice, sort }: ProductQuery): string {
   const params = new URLSearchParams();
-  if (search.trim()) params.set("search", search.trim());
-  if (category && category !== "Tất cả") params.set("category", category);
+  if (search?.trim()) params.set("search", search.trim());
+  if (category && category !== ALL_CATEGORIES) params.set("category", category);
+  if (maxPrice !== undefined) params.set("max_price", String(maxPrice));
+  if (sort && sort !== "popular") params.set("sort", sort);
   const query = params.toString();
-  return request<ProductListResponse>(`/api/products${query ? `?${query}` : ""}`);
+  return query ? `?${query}` : "";
 }
 
-export function createOrder(payload: {
-  customer_name: string;
-  phone: string;
-  address: string;
-  items: { product_id: string; quantity: number }[];
-}) {
+export function getProducts(query: ProductQuery, signal?: AbortSignal) {
+  return request<ProductListResponse>(`/api/products${productQueryString(query)}`, { signal });
+}
+
+export function createOrder(payload: CreateOrderPayload) {
   return request<Order>("/api/orders", {
     method: "POST",
     body: JSON.stringify(payload)
   });
 }
 
-export function sendChatMessage(payload: {
-  message: string;
-  mode: ChatMode;
-  conversation_id?: string;
-}) {
+export function sendChatMessage(payload: { message: string; mode: ChatMode; conversation_id?: string }) {
   return request<ChatResponse>("/api/chat", {
     method: "POST",
     body: JSON.stringify(payload)
   });
 }
 
+export function errorText(error: unknown, fallback: string): string {
+  return error instanceof Error && error.message ? error.message : fallback;
+}

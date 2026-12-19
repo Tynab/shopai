@@ -1,79 +1,119 @@
 "use client";
 
-import { Filter, Search, ShoppingCart, SlidersHorizontal, Sparkles, Truck, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { Filter, RotateCcw, Search, ShoppingCart, SlidersHorizontal, Sparkles, Truck, X } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
 import { CartDrawer } from "@/components/cart-drawer";
 import { ChatWidget } from "@/components/chat-widget";
 import { ProductCard } from "@/components/product-card";
-import { getProducts } from "@/lib/api";
+import { ProductDialog } from "@/components/product-dialog";
+import { ALL_CATEGORIES, errorText, getProducts } from "@/lib/api";
+import { addItem, cartQuantity, cartTotal, loadCart, refreshItems, removeItem, saveCart, setQuantity } from "@/lib/cart";
 import { formatVnd } from "@/lib/format";
-import type { CartItem, Order, Product } from "@/lib/types";
+import type { CartItem, Order, Product, ProductSort } from "@/lib/types";
+import { useDebouncedValue } from "@/lib/use-debounced-value";
+
+type Preset = { label: string; search: string; maxPrice?: number; sort?: ProductSort };
+
+const PRESETS: Preset[] = [
+  { label: "Tai nghe dưới 500k", search: "tai nghe", maxPrice: 500_000 },
+  { label: "Đồ đi làm", search: "đi làm" },
+  { label: "Bán chạy", search: "", sort: "popular" },
+  { label: "Dưới 200k", search: "", maxPrice: 200_000, sort: "price_asc" }
+];
+
+const SORT_OPTIONS: { value: ProductSort; label: string }[] = [
+  { value: "popular", label: "Bán chạy" },
+  { value: "rating", label: "Đánh giá cao" },
+  { value: "price_asc", label: "Giá thấp đến cao" },
+  { value: "price_desc", label: "Giá cao đến thấp" }
+];
 
 export default function HomePage() {
   const [products, setProducts] = useState<Product[]>([]);
-  const [categories, setCategories] = useState<string[]>(["Tất cả"]);
+  const [categories, setCategories] = useState<string[]>([ALL_CATEGORIES]);
   const [search, setSearch] = useState("");
-  const [category, setCategory] = useState("Tất cả");
+  const [category, setCategory] = useState(ALL_CATEGORIES);
+  const [maxPrice, setMaxPrice] = useState<number>();
+  const [sort, setSort] = useState<ProductSort>("popular");
+  const [activePreset, setActivePreset] = useState<string>();
   const [cartOpen, setCartOpen] = useState(false);
   const [cartItems, setCartItems] = useState<CartItem[]>([]);
+  const [cartLoaded, setCartLoaded] = useState(false);
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [lastOrder, setLastOrder] = useState<Order | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [reloadKey, setReloadKey] = useState(0);
+  const debouncedSearch = useDebouncedValue(search, 300);
+
+  // Giỏ hàng lưu trong localStorage để không mất khi tải lại trang.
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- đọc localStorage chỉ làm được sau khi mount
+    setCartItems(loadCart());
+    setCartLoaded(true);
+  }, []);
 
   useEffect(() => {
-    let ignore = false;
+    if (cartLoaded) saveCart(cartItems);
+  }, [cartItems, cartLoaded]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- trạng thái tải đi cùng request
     setLoading(true);
     setError("");
 
-    getProducts(search, category)
+    getProducts({ search: debouncedSearch, category, maxPrice, sort }, controller.signal)
       .then((response) => {
-        if (ignore) return;
         setProducts(response.products);
         setCategories(response.categories);
+        setCartItems((current) => refreshItems(current, response.products));
       })
       .catch((loadError) => {
-        if (ignore) return;
-        setError(loadError instanceof Error ? loadError.message : "Không tải được sản phẩm");
+        if (controller.signal.aborted) return;
+        setError(errorText(loadError, "Không tải được sản phẩm"));
       })
       .finally(() => {
-        if (!ignore) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       });
 
-    return () => {
-      ignore = true;
-    };
-  }, [search, category]);
+    return () => controller.abort();
+  }, [debouncedSearch, category, maxPrice, sort, reloadKey]);
 
-  const cartQuantity = cartItems.reduce((sum, item) => sum + item.quantity, 0);
-  const cartTotal = cartItems.reduce((sum, item) => sum + item.product.price * item.quantity, 0);
-
-  const featuredTags = useMemo(() => ["Tai nghe dưới 500k", "Đồ đi làm", "Bán chạy", "Giao nhanh"], []);
-
-  function addToCart(product: Product) {
-    setCartItems((current) => {
-      const existing = current.find((item) => item.product.id === product.id);
-      if (existing) {
-        return current.map((item) =>
-          item.product.id === product.id ? { ...item, quantity: Math.min(item.quantity + 1, product.stock) } : item
-        );
-      }
-      return [...current, { product, quantity: 1 }];
-    });
+  const handleAddToCart = useCallback((product: Product) => {
+    setCartItems((current) => addItem(current, product));
     setCartOpen(true);
+  }, []);
+
+  function applyPreset(preset: Preset) {
+    if (activePreset === preset.label) {
+      clearFilters();
+      return;
+    }
+    setActivePreset(preset.label);
+    setSearch(preset.search);
+    setMaxPrice(preset.maxPrice);
+    setSort(preset.sort ?? "popular");
+    setCategory(ALL_CATEGORIES);
   }
 
-  function updateQuantity(productId: string, quantity: number) {
-    setCartItems((current) =>
-      current
-        .map((item) => (item.product.id === productId ? { ...item, quantity: Math.max(0, Math.min(quantity, item.product.stock)) } : item))
-        .filter((item) => item.quantity > 0)
-    );
+  function clearFilters() {
+    setActivePreset(undefined);
+    setSearch("");
+    setMaxPrice(undefined);
+    setSort("popular");
+    setCategory(ALL_CATEGORIES);
   }
 
-  function removeItem(productId: string) {
-    setCartItems((current) => current.filter((item) => item.product.id !== productId));
+  function handleOrderCreated(order: Order) {
+    setLastOrder(order);
+    setCartItems([]);
+    // Tải lại để thấy tồn kho mới sau khi đặt.
+    setReloadKey((key) => key + 1);
   }
+
+  const quantity = cartQuantity(cartItems);
+  const hasFilters = Boolean(search || maxPrice !== undefined || category !== ALL_CATEGORIES || sort !== "popular");
 
   return (
     <main className="min-h-screen bg-brand-soft pb-24">
@@ -82,17 +122,18 @@ export default function HomePage() {
           <div className="flex items-center justify-between gap-4">
             <div>
               <p className="text-xs font-bold uppercase text-brand-orange">ShopAI Assistant</p>
-              <h1 className="text-2xl font-extrabold text-slate-950">Shopee-style AI Commerce</h1>
+              <h1 className="text-2xl font-extrabold text-slate-950">Mua sắm cùng trợ lý AI</h1>
             </div>
             <button
+              type="button"
               className="relative inline-flex h-11 w-11 items-center justify-center rounded-md bg-brand-ink text-white lg:hidden"
               onClick={() => setCartOpen(true)}
-              aria-label="Mở giỏ hàng"
+              aria-label={`Mở giỏ hàng (${quantity} sản phẩm)`}
             >
               <ShoppingCart className="h-5 w-5" />
-              {cartQuantity > 0 ? (
+              {quantity > 0 ? (
                 <span className="absolute -right-1 -top-1 grid h-5 min-w-5 place-items-center rounded-full bg-brand-orange px-1 text-xs font-bold">
-                  {cartQuantity}
+                  {quantity}
                 </span>
               ) : null}
             </button>
@@ -100,20 +141,27 @@ export default function HomePage() {
 
           <div className="flex flex-1 flex-col gap-3 lg:max-w-3xl lg:flex-row">
             <label className="relative flex-1">
+              <span className="sr-only">Tìm sản phẩm</span>
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
               <input
-                className="h-11 w-full rounded-md border border-slate-200 bg-slate-50 pl-10 pr-3 text-sm outline-none focus:border-brand-orange focus:bg-white"
+                type="search"
+                className="h-11 w-full rounded-md border border-slate-200 bg-slate-50 pl-10 pr-3 text-base outline-none focus:border-brand-orange focus:bg-white sm:text-sm"
                 value={search}
-                onChange={(event) => setSearch(event.target.value)}
+                maxLength={100}
+                onChange={(event) => {
+                  setSearch(event.target.value);
+                  setActivePreset(undefined);
+                }}
                 placeholder="Tìm tai nghe, balo, mỹ phẩm..."
               />
             </label>
             <button
+              type="button"
               className="hidden h-11 items-center justify-center gap-2 rounded-md bg-brand-ink px-4 text-sm font-bold text-white hover:bg-slate-700 lg:inline-flex"
               onClick={() => setCartOpen(true)}
             >
               <ShoppingCart className="h-4 w-4" />
-              Giỏ hàng ({cartQuantity})
+              Giỏ hàng ({quantity})
             </button>
           </div>
         </div>
@@ -130,16 +178,23 @@ export default function HomePage() {
               Marketplace mini để demo chatbot bán hàng có nhớ ngữ cảnh.
             </h2>
             <p className="mt-3 max-w-2xl text-sm leading-6 text-slate-600">
-              Hỏi bot về sản phẩm, giá, tồn kho, chính sách và mã đơn demo. Đổi chế độ trong chat để thấy khác biệt giữa tư vấn có context và không có context.
+              Hỏi bot về sản phẩm, giá, tồn kho, chính sách và mã đơn. Đổi chế độ trong khung chat để thấy khác biệt giữa
+              tư vấn có ngữ cảnh và không có ngữ cảnh.
             </p>
             <div className="mt-5 flex flex-wrap gap-2">
-              {featuredTags.map((tag) => (
+              {PRESETS.map((preset) => (
                 <button
-                  key={tag}
-                  className="rounded-md border border-slate-200 bg-white px-3 py-2 text-sm font-semibold text-slate-700 hover:border-brand-orange hover:text-brand-orange"
-                  onClick={() => setSearch(tag.replace("Đồ đi làm", "balo").replace("Bán chạy", "").replace("Giao nhanh", "tai nghe").replace("Tai nghe dưới 500k", "tai nghe dưới 500k"))}
+                  type="button"
+                  key={preset.label}
+                  aria-pressed={activePreset === preset.label}
+                  className={`rounded-md border px-3 py-2 text-sm font-semibold ${
+                    activePreset === preset.label
+                      ? "border-brand-orange bg-orange-50 text-brand-orange"
+                      : "border-slate-200 bg-white text-slate-700 hover:border-brand-orange hover:text-brand-orange"
+                  }`}
+                  onClick={() => applyPreset(preset)}
                 >
-                  {tag}
+                  {preset.label}
                 </button>
               ))}
             </div>
@@ -147,15 +202,15 @@ export default function HomePage() {
 
           <div className="grid grid-cols-2 gap-3">
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
-              <p className="text-sm text-slate-500">Sản phẩm demo</p>
-              <p className="mt-2 text-2xl font-extrabold text-slate-950">{products.length}</p>
+              <p className="text-sm text-slate-500">Sản phẩm đang hiển thị</p>
+              <p className="mt-2 text-2xl font-extrabold text-slate-950">{loading ? "…" : products.length}</p>
             </div>
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
               <p className="text-sm text-slate-500">Giá trị giỏ</p>
-              <p className="mt-2 text-2xl font-extrabold text-slate-950">{formatVnd(cartTotal)}</p>
+              <p className="mt-2 text-2xl font-extrabold text-slate-950">{formatVnd(cartTotal(cartItems))}</p>
             </div>
             <div className="col-span-2 flex items-center gap-3 rounded-lg border border-teal-100 bg-teal-50 p-4">
-              <Truck className="h-6 w-6 text-brand-teal" />
+              <Truck className="h-6 w-6 shrink-0 text-brand-teal" />
               <p className="text-sm font-semibold leading-6 text-teal-900">Đơn từ 499.000đ được miễn phí vận chuyển tiêu chuẩn.</p>
             </div>
           </div>
@@ -164,31 +219,45 @@ export default function HomePage() {
 
       <section className="mx-auto max-w-7xl px-4 py-6">
         {lastOrder ? (
-          <div className="mb-5 flex flex-col gap-3 rounded-lg border border-teal-200 bg-teal-50 p-4 md:flex-row md:items-center md:justify-between">
+          <div
+            role="status"
+            className="mb-5 flex flex-col gap-3 rounded-lg border border-teal-200 bg-teal-50 p-4 md:flex-row md:items-center md:justify-between"
+          >
             <div>
-              <p className="text-sm font-bold text-teal-900">Đã tạo đơn {lastOrder.id}</p>
+              <p className="text-sm font-bold text-teal-900">
+                Đã tạo đơn {lastOrder.id}, tổng {formatVnd(lastOrder.total_amount)}
+              </p>
               <p className="mt-1 text-sm text-teal-800">
-                Trạng thái: {lastOrder.status}. Bạn có thể hỏi bot: "Kiểm tra đơn {lastOrder.id}".
+                Trạng thái: {lastOrder.status}. Bạn có thể hỏi bot: &quot;Kiểm tra đơn {lastOrder.id}&quot;.
               </p>
             </div>
-            <button className="self-start rounded-md p-2 text-teal-700 hover:bg-teal-100 md:self-auto" onClick={() => setLastOrder(null)} aria-label="Ẩn thông báo đơn hàng">
+            <button
+              type="button"
+              className="self-start rounded-md p-2 text-teal-700 hover:bg-teal-100 md:self-auto"
+              onClick={() => setLastOrder(null)}
+              aria-label="Ẩn thông báo đơn hàng"
+            >
               <X className="h-4 w-4" />
             </button>
           </div>
         ) : null}
 
-        <div className="mb-5 flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
-          <div>
+        <div className="mb-5 flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
+          <div className="min-w-0">
             <p className="flex items-center gap-2 text-sm font-bold text-slate-500">
               <Filter className="h-4 w-4" />
               Danh mục
             </p>
-            <div className="mt-3 flex gap-2 overflow-x-auto">
+            <div className="mt-3 flex gap-2 overflow-x-auto pb-1">
               {categories.map((item) => (
                 <button
+                  type="button"
                   key={item}
+                  aria-pressed={category === item}
                   className={`h-9 shrink-0 rounded-md px-3 text-sm font-semibold ${
-                    category === item ? "bg-brand-orange text-white" : "border border-slate-200 bg-white text-slate-700 hover:border-brand-orange hover:text-brand-orange"
+                    category === item
+                      ? "bg-brand-orange text-white"
+                      : "border border-slate-200 bg-white text-slate-700 hover:border-brand-orange hover:text-brand-orange"
                   }`}
                   onClick={() => setCategory(item)}
                 >
@@ -197,97 +266,98 @@ export default function HomePage() {
               ))}
             </div>
           </div>
-          <div className="inline-flex items-center gap-2 rounded-md border border-slate-200 bg-white px-3 py-2 text-sm text-slate-500">
-            <SlidersHorizontal className="h-4 w-4" />
-            Sắp xếp: liên quan nhất
+          <div className="flex items-center gap-2">
+            {hasFilters ? (
+              <button
+                type="button"
+                className="inline-flex h-10 items-center gap-2 rounded-md px-3 text-sm font-semibold text-slate-600 hover:bg-white"
+                onClick={clearFilters}
+              >
+                <RotateCcw className="h-4 w-4" />
+                Bỏ lọc
+              </button>
+            ) : null}
+            <label className="inline-flex h-10 items-center gap-2 rounded-md border border-slate-200 bg-white px-3 text-sm text-slate-500">
+              <SlidersHorizontal className="h-4 w-4" />
+              <span className="sr-only sm:not-sr-only">Sắp xếp:</span>
+              <select
+                className="bg-transparent font-semibold text-slate-700 outline-none"
+                value={sort}
+                onChange={(event) => {
+                  setSort(event.target.value as ProductSort);
+                  setActivePreset(undefined);
+                }}
+              >
+                {SORT_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </label>
           </div>
         </div>
 
-        {error ? <div className="rounded-lg border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700">{error}</div> : null}
+        {maxPrice !== undefined ? (
+          <p className="mb-4 text-sm text-slate-600">Đang lọc giá tối đa {formatVnd(maxPrice)}.</p>
+        ) : null}
 
-        {loading ? (
-          <div className="grid grid-cols-2 gap-4 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
+        {error ? (
+          <div className="flex flex-col gap-3 rounded-lg border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700 sm:flex-row sm:items-center sm:justify-between">
+            <span>{error}</span>
+            <button
+              type="button"
+              className="self-start rounded-md border border-rose-200 bg-white px-3 py-2 font-semibold hover:bg-rose-100"
+              onClick={() => setReloadKey((key) => key + 1)}
+            >
+              Thử lại
+            </button>
+          </div>
+        ) : loading && !products.length ? (
+          <div className="grid grid-cols-2 gap-4 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5" aria-busy="true">
             {Array.from({ length: 10 }).map((_, index) => (
               <div key={index} className="h-80 animate-pulse rounded-lg bg-white" />
             ))}
           </div>
-        ) : (
-          <div className="grid grid-cols-2 gap-4 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
+        ) : products.length ? (
+          <div
+            className={`grid grid-cols-2 gap-4 transition-opacity md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 ${loading ? "opacity-60" : ""}`}
+            aria-busy={loading}
+          >
             {products.map((product) => (
-              <ProductCard key={product.id} product={product} onAddToCart={addToCart} onOpen={setSelectedProduct} />
+              <ProductCard key={product.id} product={product} onAddToCart={handleAddToCart} onOpen={setSelectedProduct} />
             ))}
+          </div>
+        ) : (
+          <div className="rounded-lg border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-500">
+            Không có sản phẩm phù hợp.{" "}
+            <button type="button" className="font-semibold text-brand-orange hover:underline" onClick={clearFilters}>
+              Xem tất cả sản phẩm
+            </button>
           </div>
         )}
       </section>
 
       {selectedProduct ? (
-        <div className="fixed inset-0 z-30 grid place-items-center bg-slate-950/40 px-4 py-8" onClick={() => setSelectedProduct(null)}>
-          <article className="grid max-h-[90vh] w-full max-w-4xl overflow-hidden rounded-lg bg-white shadow-panel md:grid-cols-2" onClick={(event) => event.stopPropagation()}>
-            <div className="min-h-80 bg-slate-100">
-              <img src={selectedProduct.image_url} alt={selectedProduct.name} className="h-full w-full object-cover" />
-            </div>
-            <div className="flex max-h-[90vh] flex-col overflow-y-auto p-6">
-              <div className="flex items-start justify-between gap-4">
-                <div>
-                  <p className="text-sm font-bold text-brand-orange">{selectedProduct.category}</p>
-                  <h3 className="mt-2 text-2xl font-extrabold leading-tight text-slate-950">{selectedProduct.name}</h3>
-                </div>
-                <button className="rounded-md p-2 text-slate-500 hover:bg-slate-100" onClick={() => setSelectedProduct(null)} aria-label="Đóng chi tiết sản phẩm">
-                  <X className="h-5 w-5" />
-                </button>
-              </div>
-
-              <p className="mt-4 text-3xl font-extrabold text-brand-orange">{formatVnd(selectedProduct.price)}</p>
-              <p className="mt-4 text-sm leading-6 text-slate-600">{selectedProduct.description}</p>
-
-              <div className="mt-5 grid grid-cols-3 gap-3">
-                <div className="rounded-md bg-slate-50 p-3">
-                  <p className="text-xs text-slate-500">Đánh giá</p>
-                  <p className="mt-1 font-bold text-slate-900">{selectedProduct.rating}/5</p>
-                </div>
-                <div className="rounded-md bg-slate-50 p-3">
-                  <p className="text-xs text-slate-500">Đã bán</p>
-                  <p className="mt-1 font-bold text-slate-900">{selectedProduct.sold_count.toLocaleString("vi-VN")}</p>
-                </div>
-                <div className="rounded-md bg-slate-50 p-3">
-                  <p className="text-xs text-slate-500">Tồn kho</p>
-                  <p className="mt-1 font-bold text-slate-900">{selectedProduct.stock}</p>
-                </div>
-              </div>
-
-              <div className="mt-5">
-                <p className="text-sm font-bold text-slate-900">Màu sắc / phiên bản</p>
-                <div className="mt-2 flex flex-wrap gap-2">
-                  {selectedProduct.variants.map((variant) => (
-                    <span key={variant} className="rounded-md border border-slate-200 px-3 py-2 text-sm text-slate-700">
-                      {variant}
-                    </span>
-                  ))}
-                </div>
-              </div>
-
-              <button
-                className="mt-auto h-12 rounded-md bg-brand-orange px-4 text-sm font-bold text-white hover:bg-orange-600"
-                onClick={() => addToCart(selectedProduct)}
-              >
-                Thêm vào giỏ
-              </button>
-            </div>
-          </article>
-        </div>
+        <ProductDialog
+          product={selectedProduct}
+          onClose={() => setSelectedProduct(null)}
+          onAddToCart={(product) => {
+            handleAddToCart(product);
+            setSelectedProduct(null);
+          }}
+        />
       ) : null}
 
       <CartDrawer
         open={cartOpen}
         items={cartItems}
         onClose={() => setCartOpen(false)}
-        onUpdateQuantity={updateQuantity}
-        onRemove={removeItem}
-        onOrderCreated={setLastOrder}
-        onClear={() => setCartItems([])}
+        onUpdateQuantity={(productId, nextQuantity) => setCartItems((current) => setQuantity(current, productId, nextQuantity))}
+        onRemove={(productId) => setCartItems((current) => removeItem(current, productId))}
+        onOrderCreated={handleOrderCreated}
       />
       <ChatWidget />
     </main>
   );
 }
-

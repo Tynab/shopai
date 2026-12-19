@@ -1,9 +1,13 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
   title: "ShopAI Assistant",
-  description: "Shopee-like ecommerce demo with an AI customer support assistant"
+  description: "Demo sàn thương mại điện tử có trợ lý AI chăm sóc khách hàng: tư vấn sản phẩm, tra đơn và chính sách."
+};
+
+export const viewport: Viewport = {
+  themeColor: "#ee4d2d"
 };
 
 export default function RootLayout({
@@ -17,4 +21,3 @@ export default function RootLayout({
     </html>
   );
 }
-
