@@ -66,3 +66,12 @@ create index if not exists idx_products_tags on public.products using gin(tags);
 create index if not exists idx_order_items_order_id on public.order_items(order_id);
 create index if not exists idx_messages_conversation_id on public.messages(conversation_id);
 
+
+-- Supabase mở các bảng trong schema public qua REST API bằng anon key. Bật RLS (không tạo policy)
+-- để chặn truy cập đó; backend kết nối bằng chủ sở hữu bảng nên không bị ảnh hưởng.
+alter table public.products enable row level security;
+alter table public.faqs enable row level security;
+alter table public.orders enable row level security;
+alter table public.order_items enable row level security;
+alter table public.conversations enable row level security;
+alter table public.messages enable row level security;

@@ -1,19 +1,21 @@
-# PostgreSQL / Supabase Setup
+# PostgreSQL / Supabase
 
-Run these files in Supabase SQL Editor, or any PostgreSQL client connected to your database:
+Chạy hai file sau trong Supabase SQL Editor hoặc bất kỳ client PostgreSQL nào đang kết nối tới database:
 
 1. `schema.sql`
 2. `seed.sql`
 
-The seed file uses `on conflict` upserts, so you can run it multiple times while developing.
+`seed.sql` dùng `on conflict ... do update` nên chạy lại nhiều lần được (tồn kho và số đã bán sẽ về giá trị mẫu).
 
-After that, put database access in:
+Khi chạy bằng Docker Compose ở thư mục gốc, hai file này được nạp tự động lúc tạo database lần đầu.
+
+Sau đó điền thông tin kết nối vào:
 
 ```txt
-backend/.env
+shopai-be/.env
 ```
 
-Required values:
+Các giá trị cần có:
 
 ```bash
 DB_HOST=your-db-host
@@ -24,6 +26,6 @@ DB_DATABASE=postgres
 DB_SSLMODE=require
 ```
 
-For Supabase, get them in `Project Settings` > `Database` > `Connection string` or `Connection parameters`.
+Với Supabase, lấy các giá trị này ở `Project Settings` > `Database` > `Connection string` hoặc `Connection parameters`.
 
-The backend automatically uses PostgreSQL when the DB values are present. Otherwise it falls back to mock data.
+Backend tự dùng PostgreSQL khi có `DB_HOST`, `DB_USER` và `DB_DATABASE`; thiếu thì dùng dữ liệu mẫu.
