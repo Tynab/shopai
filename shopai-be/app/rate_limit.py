@@ -1,10 +1,16 @@
-"""Giới hạn số request theo khóa (IP) trong cửa sổ trượt, lưu trong bộ nhớ tiến trình."""
+"""Giới hạn số request theo khóa (IP, số điện thoại...) trong cửa sổ trượt, lưu trong bộ nhớ tiến trình.
+
+Mỗi tiến trình có bộ đếm riêng: chạy nhiều worker/replica thì giới hạn thực tế nhân lên theo số tiến trình.
+Môi trường thật nên giới hạn thêm ở reverse proxy.
+"""
 
 from __future__ import annotations
 
 import threading
 import time
 from collections import deque
+
+from fastapi import HTTPException, Request
 
 
 class RateLimiter:
@@ -36,8 +42,13 @@ class RateLimiter:
         with self._lock:
             hits = self._hits.get(key)
             if not hits:
-                return 0
+                return 1
             return max(1, int(self.window - (time.monotonic() - hits[0])) + 1)
+
+    def check(self, key: str, message: str) -> None:
+        """Ném 429 kèm Retry-After nếu vượt giới hạn."""
+        if not self.allow(key):
+            raise HTTPException(status_code=429, detail=message, headers={"Retry-After": str(self.retry_after(key))})
 
     def reset(self) -> None:
         with self._lock:
@@ -50,3 +61,8 @@ class RateLimiter:
             # Vẫn đầy: bỏ các khóa cũ nhất để không phình bộ nhớ.
             for key in list(self._hits)[: len(self._hits) // 2]:
                 del self._hits[key]
+
+
+def client_ip(request: Request) -> str:
+    """IP khách theo uvicorn (đã xét X-Forwarded-For nếu proxy nằm trong FORWARDED_ALLOW_IPS)."""
+    return request.client.host if request.client else "unknown"

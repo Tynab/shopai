@@ -79,3 +79,40 @@ def test_retrieve_product_by_id_or_slug(client):
     missing = client.get("/api/products/khong-ton-tai")
     assert missing.status_code == 404
     assert missing.json()["detail"] == "Không tìm thấy sản phẩm"
+
+
+def test_database_errors_become_503(client, monkeypatch):
+    import psycopg
+
+    from app.services import data_service
+
+    def broken(*args, **kwargs):
+        raise psycopg.errors.InternalError("prepared statement does not exist")
+
+    monkeypatch.setattr(data_service, "list_products", broken)
+    response = client.get("/api/products")
+    assert response.status_code == 503
+    assert "Cơ sở dữ liệu" in response.json()["detail"]
+
+
+def test_liveness_does_not_touch_database(client):
+    assert client.get("/api/live").json() == {"status": "ok"}
+
+
+def test_cors_preflight_allows_frontend_origins_and_idempotency_header(client):
+    for origin in ("http://localhost:3000", "http://127.0.0.1:3000"):
+        response = client.options(
+            "/api/orders",
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type,idempotency-key",
+            },
+        )
+        assert response.status_code == 200, origin
+        assert response.headers["access-control-allow-origin"] == origin
+    blocked = client.options(
+        "/api/orders",
+        headers={"Origin": "http://evil.example", "Access-Control-Request-Method": "POST"},
+    )
+    assert "access-control-allow-origin" not in blocked.headers

@@ -1,65 +1,66 @@
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Header, HTTPException, Request, Response, status
 
-from app.schemas.order import CreateOrderRequest, Order
+from app.config import get_settings
+from app.rate_limit import RateLimiter, client_ip
+from app.schemas.order import CreateOrderRequest, Order, OrderLookupRequest, OrderSummary
 from app.services import data_service
 
 router = APIRouter(prefix="/api/orders", tags=["orders"])
 
+_settings = get_settings()
+create_limiter = RateLimiter(_settings.order_rate_limit_per_hour, window_seconds=3600)
+lookup_limiter = RateLimiter(_settings.order_lookup_rate_limit_per_minute)
 
-def _digits(value: str) -> str:
-    digits = "".join(char for char in value if char.isdigit())
-    # +84901234567 và 0901234567 là cùng một số.
-    return "0" + digits[2:] if value.strip().startswith("+84") else digits
-
-
-def mask_phone(phone: str) -> str:
-    digits = _digits(phone)
-    if len(digits) < 7:
-        return "*" * len(digits)
-    return f"{digits[:3]}{'*' * (len(digits) - 6)}{digits[-3:]}"
-
-
-def mask_address(address: str) -> str:
-    # Chỉ giữ phần tỉnh/thành (sau dấu phẩy cuối cùng).
-    parts = [part.strip() for part in address.split(",") if part.strip()]
-    return f"***, {parts[-1]}" if len(parts) > 1 else "***"
+NOT_FOUND = "Không tìm thấy đơn hàng"
+IdempotencyKey = Annotated[
+    str | None,
+    Header(
+        alias="Idempotency-Key",
+        min_length=8,
+        max_length=100,
+        description="Mã ngẫu nhiên cho mỗi lần đặt; gửi lại cùng mã sẽ nhận lại đơn cũ thay vì tạo đơn mới",
+    ),
+]
 
 
-def mask_name(name: str) -> str:
-    words = name.split()
-    if len(words) <= 1:
-        return f"{name[:1]}***"
-    return " ".join([*(f"{word[0]}." for word in words[:-1]), words[-1]])
-
-
-@router.get("/{order_id}", response_model=Order)
-def retrieve_order(
-    order_id: str,
-    phone: Annotated[
-        str | None, Query(max_length=20, description="Số điện thoại đặt hàng để xem đầy đủ thông tin")
-    ] = None,
-):
+@router.get("/{order_id}", response_model=OrderSummary)
+def retrieve_order(order_id: str, request: Request):
+    """Trạng thái và sản phẩm của đơn. Không trả tên, số điện thoại, địa chỉ: xem đầy đủ qua POST /lookup."""
+    lookup_limiter.check(client_ip(request), "Bạn tra đơn hơi nhanh, thử lại sau ít phút nhé.")
     order = data_service.get_order(order_id)
     if not order:
-        raise HTTPException(status_code=404, detail="Không tìm thấy đơn hàng")
-    # Mã đơn tăng dần nên dễ đoán: ai không có số điện thoại đặt hàng chỉ thấy thông tin đã che.
-    if not phone or _digits(phone) != _digits(order["phone"]):
-        order = {
-            **order,
-            "customer_name": mask_name(order["customer_name"]),
-            "phone": mask_phone(order["phone"]),
-            "address": mask_address(order["address"]),
-        }
+        raise HTTPException(status_code=404, detail=NOT_FOUND)
+    return order
+
+
+@router.post("/lookup", response_model=Order)
+def lookup_order(payload: OrderLookupRequest, request: Request):
+    """Đơn đầy đủ khi số điện thoại khớp. Sai mã hay sai số đều trả 404 giống nhau."""
+    lookup_limiter.check(client_ip(request), "Bạn tra đơn hơi nhanh, thử lại sau ít phút nhé.")
+    order = data_service.find_order_for_customer(payload.order_id, payload.phone)
+    if not order:
+        raise HTTPException(status_code=404, detail=NOT_FOUND)
     return order
 
 
 @router.post("", response_model=Order, status_code=status.HTTP_201_CREATED)
-def create_order(payload: CreateOrderRequest):
+def create_order(
+    payload: CreateOrderRequest,
+    request: Request,
+    response: Response,
+    idempotency_key: IdempotencyKey = None,
+):
+    message = "Bạn đặt hàng hơi nhiều trong thời gian ngắn, thử lại sau nhé."
+    create_limiter.check(f"ip:{client_ip(request)}", message)
+    create_limiter.check(f"phone:{payload.phone}", message)
     try:
-        return data_service.create_order(payload)
+        order, created = data_service.create_order(payload, idempotency_key)
     except data_service.ProductNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except data_service.OutOfStockError as exc:
+    except (data_service.OutOfStockError, data_service.IdempotencyConflictError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if not created:
+        response.status_code = status.HTTP_200_OK
+    return order

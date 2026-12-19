@@ -1,4 +1,5 @@
 import logging
+import os
 from contextlib import asynccontextmanager
 
 import psycopg
@@ -15,12 +16,19 @@ from app.services import data_service
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("shopai")
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     settings = get_settings()
+    workers = os.getenv("WEB_CONCURRENCY", "1")
+    if not settings.postgres_enabled and workers.isdigit() and int(workers) > 1:
+        logger.warning(
+            "Dữ liệu mẫu nằm trong bộ nhớ từng tiến trình: chạy %s worker sẽ cho mỗi worker một kho riêng "
+            "(trùng mã đơn, tồn kho lệch). Dùng 1 worker hoặc cấu hình PostgreSQL.",
+            workers,
+        )
     logger.info(
         "Starting ShopAI API: data=%s, ai=%s",
         "postgres" if settings.postgres_enabled else "mock",
@@ -42,7 +50,7 @@ app.add_middleware(
     allow_origins=get_settings().frontend_origins,
     allow_credentials=False,
     allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type", "Idempotency-Key"],
 )
 
 app.include_router(products.router)
@@ -61,11 +69,18 @@ async def validation_error_handler(_: Request, exc: RequestValidationError):
     return JSONResponse(status_code=422, content={"detail": detail or "Dữ liệu không hợp lệ", "errors": errors})
 
 
-@app.exception_handler(psycopg.OperationalError)
+@app.exception_handler(psycopg.Error)
 @app.exception_handler(PoolTimeout)
-async def database_unavailable_handler(_: Request, exc: Exception):
-    logger.error("Database unavailable: %s", exc)
+async def database_error_handler(_: Request, exc: Exception):
+    # Lỗi kết nối, pooler, timeout... đều là lỗi tạm thời phía máy chủ; ghi log đủ để điều tra.
+    logger.error("Database error: %s: %s", type(exc).__name__, exc)
     return JSONResponse(status_code=503, content={"detail": "Cơ sở dữ liệu tạm thời không phản hồi, thử lại sau nhé."})
+
+
+@app.get("/api/live", tags=["health"])
+def liveness():
+    """Tiến trình còn sống (không kiểm tra database), dùng cho liveness probe."""
+    return {"status": "ok"}
 
 
 @app.get("/api/health", tags=["health"])

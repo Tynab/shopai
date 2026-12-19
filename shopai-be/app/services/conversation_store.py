@@ -1,4 +1,7 @@
-"""Lưu lịch sử hội thoại: bảng conversations/messages khi có PostgreSQL, ngược lại trong bộ nhớ."""
+"""Lưu lịch sử hội thoại: bảng conversations/messages khi có PostgreSQL, ngược lại trong bộ nhớ.
+
+Hội thoại chỉ được tạo khi có tin nhắn đầu tiên được lưu, để request rác không sinh dòng rỗng.
+"""
 
 from __future__ import annotations
 
@@ -27,25 +30,31 @@ class MemoryConversationStore:
         self._conversations: OrderedDict[str, list[ChatMessage]] = OrderedDict()
         self._lock = threading.Lock()
 
+    def resolve_id(self, conversation_id: str | None) -> str:
+        conversation_id = _valid_uuid(conversation_id)
+        with self._lock:
+            if conversation_id and conversation_id in self._conversations:
+                return conversation_id
+        return str(uuid.uuid4())
+
     def load(self, conversation_id: str | None, mode: ChatMode) -> tuple[str, list[ChatMessage]]:
-        settings = get_settings()
+        limit = get_settings().chat_history_limit
         conversation_id = _valid_uuid(conversation_id)
         with self._lock:
             if conversation_id and conversation_id in self._conversations:
                 self._conversations.move_to_end(conversation_id)
-                return conversation_id, list(self._conversations[conversation_id][-settings.chat_history_limit :])
-            conversation_id = str(uuid.uuid4())
-            self._conversations[conversation_id] = []
-            while len(self._conversations) > max(1, settings.chat_max_conversations):
-                self._conversations.popitem(last=False)
-            return conversation_id, []
+                return conversation_id, list(self._conversations[conversation_id][-limit:])
+        return str(uuid.uuid4()), []
 
-    def append(self, conversation_id: str, messages: list[ChatMessage]) -> None:
-        limit = get_settings().chat_history_limit
+    def append(self, conversation_id: str, mode: ChatMode, messages: list[ChatMessage]) -> None:
+        settings = get_settings()
         with self._lock:
             history = self._conversations.setdefault(conversation_id, [])
+            self._conversations.move_to_end(conversation_id)
             history.extend(messages)
-            del history[: max(0, len(history) - limit)]
+            del history[: max(0, len(history) - settings.chat_history_limit)]
+            while len(self._conversations) > max(1, settings.chat_max_conversations):
+                self._conversations.popitem(last=False)
 
     def reset(self) -> None:
         with self._lock:
@@ -53,45 +62,56 @@ class MemoryConversationStore:
 
 
 class PostgresConversationStore:
+    def _exists(self, conn, conversation_id: str | None) -> bool:
+        if not conversation_id:
+            return False
+        return (
+            conn.execute("select 1 from public.conversations where id = %s", (conversation_id,)).fetchone() is not None
+        )
+
+    def resolve_id(self, conversation_id: str | None) -> str:
+        conversation_id = _valid_uuid(conversation_id)
+        with data_service.connect() as conn:
+            if self._exists(conn, conversation_id):
+                return conversation_id
+        return str(uuid.uuid4())
+
     def load(self, conversation_id: str | None, mode: ChatMode) -> tuple[str, list[ChatMessage]]:
         limit = get_settings().chat_history_limit
         conversation_id = _valid_uuid(conversation_id)
         with data_service.connect() as conn:
-            if conversation_id:
-                exists = conn.execute("select 1 from public.conversations where id = %s", (conversation_id,)).fetchone()
-                if exists:
-                    rows = conn.execute(
-                        """
-                        select role, content from (
-                          select role, content, created_at, id
-                          from public.messages
-                          where conversation_id = %s and role in ('user', 'assistant')
-                          order by created_at desc, id desc
-                          limit %s
-                        ) recent
-                        order by created_at asc, id asc
-                        """,
-                        (conversation_id, limit),
-                    ).fetchall()
-                    return conversation_id, [ChatMessage(**row) for row in rows]
-            row = conn.execute(
-                "insert into public.conversations (mode) values (%s) returning id", (mode.value,)
-            ).fetchone()
-            return str(row["id"]), []
-
-    def append(self, conversation_id: str, messages: list[ChatMessage]) -> None:
-        with data_service.connect() as conn, conn.transaction(), conn.cursor() as cur:
-            # clock_timestamp() để tin nhắn trong cùng transaction vẫn có thứ tự thời gian.
-            cur.executemany(
+            if not self._exists(conn, conversation_id):
+                return str(uuid.uuid4()), []
+            rows = conn.execute(
                 """
-                insert into public.messages (conversation_id, role, content, created_at)
-                values (%s, %s, %s, clock_timestamp())
+                select role, content from (
+                  select role, content, created_at, id
+                  from public.messages
+                  where conversation_id = %s and role in ('user', 'assistant')
+                  order by created_at desc, id desc
+                  limit %s
+                ) recent
+                order by created_at asc, id asc
                 """,
-                [(conversation_id, message.role, message.content) for message in messages],
-            )
+                (conversation_id, limit),
+            ).fetchall()
+            return conversation_id, [ChatMessage(**row) for row in rows]
 
-    def reset(self) -> None:  # pragma: no cover - test tự dọn bảng
-        pass
+    def append(self, conversation_id: str, mode: ChatMode, messages: list[ChatMessage]) -> None:
+        with data_service.connect() as conn, conn.transaction():
+            conn.execute(
+                "insert into public.conversations (id, mode) values (%s, %s) on conflict (id) do nothing",
+                (conversation_id, mode.value),
+            )
+            with conn.cursor() as cur:
+                # clock_timestamp() để tin nhắn trong cùng transaction vẫn có thứ tự thời gian.
+                cur.executemany(
+                    """
+                    insert into public.messages (conversation_id, role, content, created_at)
+                    values (%s, %s, %s, clock_timestamp())
+                    """,
+                    [(conversation_id, message.role, message.content) for message in messages],
+                )
 
 
 _memory_store = MemoryConversationStore()

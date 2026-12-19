@@ -61,6 +61,23 @@ create table if not exists public.messages (
   created_at timestamptz not null default now()
 );
 
+-- Cột bổ sung sau bản đầu tiên: chạy lại file này trên database cũ là đủ để nâng cấp.
+alter table public.orders add column if not exists idempotency_key text;
+alter table public.orders add column if not exists expires_at timestamptz;
+create unique index if not exists idx_orders_idempotency_key on public.orders(idempotency_key);
+create index if not exists idx_orders_pending_expiry on public.orders(expires_at)
+  where status = 'Chờ xác nhận' and expires_at is not null;
+
+-- Mã đơn ODxxxx lấy từ sequence để tạo đơn không phải quét bảng.
+create sequence if not exists public.order_number_seq start 1001;
+select setval(
+  'public.order_number_seq',
+  greatest(
+    (select coalesce(max((substring(id from '^OD([0-9]+)$'))::bigint), 1000) from public.orders),
+    (select case when is_called then last_value else last_value - 1 end from public.order_number_seq)
+  )
+);
+
 create index if not exists idx_products_category on public.products(category);
 create index if not exists idx_products_tags on public.products using gin(tags);
 create index if not exists idx_order_items_order_id on public.order_items(order_id);
