@@ -7,7 +7,7 @@ name: shopai
 
 services:
   db:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     restart: unless-stopped
     environment:
       POSTGRES_DB: shopai
@@ -39,7 +39,14 @@ services:
       DB_SSLMODE: disable
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-5-mini}
-      FRONTEND_ORIGIN: ${PUBLIC_WEB_URL:-http://localhost:3000}
+      OPENAI_REASONING_EFFORT: ${OPENAI_REASONING_EFFORT:-}
+      # Mặc định cho phép cả localhost và 127.0.0.1 với đúng cổng web đang dùng.
+      FRONTEND_ORIGIN: ${PUBLIC_WEB_URL:-http://localhost:${WEB_PORT:-3000},http://127.0.0.1:${WEB_PORT:-3000}}
+      CHAT_RATE_LIMIT_PER_MINUTE: ${CHAT_RATE_LIMIT_PER_MINUTE:-20}
+      ORDER_HOLD_HOURS: ${ORDER_HOLD_HOURS:-24}
+      ORDER_RATE_LIMIT_PER_HOUR: ${ORDER_RATE_LIMIT_PER_HOUR:-10}
+      # Chỉ đặt khi có reverse proxy đứng trước backend: IP của proxy, để giới hạn tốc độ theo IP thật của khách.
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${API_PORT:-8000}:8000"
 
@@ -47,7 +54,7 @@ services:
     build:
       context: ./shopai-fe
       args:
-        NEXT_PUBLIC_API_BASE_URL: ${PUBLIC_API_URL:-http://localhost:8000}
+        NEXT_PUBLIC_API_BASE_URL: ${PUBLIC_API_URL:-http://localhost:${API_PORT:-8000}}
     restart: unless-stopped
     depends_on:
       backend:

@@ -27,6 +27,8 @@ docker compose up --build
 
 Database được tạo từ `shopai-be/supabase/schema.sql` và `seed.sql` ở lần chạy đầu. Muốn làm lại từ đầu: `docker compose down -v`.
 
+Mở web bằng `localhost` hay `127.0.0.1` đều được. Đổi `WEB_PORT`/`API_PORT` thì địa chỉ API và CORS tự đổi theo; chạy trên máy chủ thật thì đặt `PUBLIC_WEB_URL` và `PUBLIC_API_URL` rồi build lại.
+
 Không có `OPENAI_API_KEY` thì bot vẫn chạy bằng bộ luật dự phòng (không tốn phí), khung chat ghi "bot dự phòng".
 
 ## Chạy từng phần khi phát triển
@@ -58,6 +60,12 @@ Chi tiết cấu hình, API và cách chạy test: [shopai-be/README.md](shopai-
 
 CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) chạy trên mỗi pull request:
 
-- Backend: `ruff`, `pytest` trên cả dữ liệu mẫu và PostgreSQL 16
+- Backend: `ruff`, `pytest` trên cả dữ liệu mẫu và PostgreSQL 16, `pip-audit`
 - Frontend: ESLint, TypeScript, Vitest, `next build`, `npm audit`
-- Docker Compose: dựng cả hệ thống, tạo đơn và hỏi bot qua API thật
+- Docker Compose: dựng cả hệ thống, tạo đơn (kể cả gửi lại cùng `Idempotency-Key`), tra đơn, hỏi bot, kiểm tra CORS và header bảo mật qua HTTP thật
+
+## Giới hạn nên biết
+
+- Đơn mới giữ hàng 24 giờ (`ORDER_HOLD_HOURS`); chưa có trang quản trị xác nhận đơn nên đơn quá hạn tự chuyển "Đã hủy" và trả tồn kho.
+- Mỗi đơn tối đa 10 sản phẩm cho mỗi loại và 30 sản phẩm tất cả; mỗi IP và mỗi số điện thoại đặt tối đa 10 đơn/giờ.
+- Các giới hạn tốc độ nằm trong bộ nhớ từng tiến trình backend. Chạy nhiều replica thì nên giới hạn thêm ở reverse proxy.
