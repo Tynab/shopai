@@ -48,6 +48,8 @@ jobs:
       - run: ruff check .
       - run: ruff format --check .
       - run: pytest
+      - name: Kiểm tra lỗ hổng dependency
+        run: pip install pip-audit && pip-audit -r requirements.txt
 
   frontend:
     name: Frontend (lint, typecheck, test, build)
@@ -83,12 +85,24 @@ jobs:
           set -euo pipefail
           curl -fsS http://127.0.0.1:8000/api/health | tee /dev/stderr | grep -q '"data_source":"postgres"'
           curl -fsS "http://127.0.0.1:8000/api/products?search=tai%20nghe" | grep -q AirBeat
+          order='{"customer_name":"Nguyen An","phone":"0901234567","address":"12 Le Loi, Da Nang","items":[{"product_id":"p001","quantity":1}]}'
           curl -fsS -X POST http://127.0.0.1:8000/api/orders -H 'Content-Type: application/json' \
-            -d '{"customer_name":"Nguyen An","phone":"0901234567","address":"12 Le Loi, Da Nang","items":[{"product_id":"p001","quantity":1}]}' \
-            | grep -q '"id":"OD1004"'
+            -H 'Idempotency-Key: ci-smoke-0001' -d "$order" | grep -q '"id":"OD1004"'
+          # Gửi lại cùng Idempotency-Key: nhận lại đơn cũ, không tạo đơn mới.
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8000/api/orders \
+            -H 'Content-Type: application/json' -H 'Idempotency-Key: ci-smoke-0001' -d "$order")" = 200
+          curl -fsS http://127.0.0.1:8000/api/orders/OD1004 | grep -vq '0901234567'
+          curl -fsS -X POST http://127.0.0.1:8000/api/orders/lookup -H 'Content-Type: application/json' \
+            -d '{"order_id":"OD1004","phone":"0901234567"}' | grep -q '0901234567'
           curl -fsS -X POST http://127.0.0.1:8000/api/chat -H 'Content-Type: application/json' \
             -d '{"message":"Kiểm tra đơn OD1004"}' | grep -q 'OD1004'
+          # Trình duyệt mở web bằng localhost hay 127.0.0.1 đều gọi được API (CORS).
+          for origin in http://localhost:3000 http://127.0.0.1:3000; do
+            curl -fsS -o /dev/null -X OPTIONS http://127.0.0.1:8000/api/orders -H "Origin: $origin" \
+              -H 'Access-Control-Request-Method: POST' -H 'Access-Control-Request-Headers: content-type,idempotency-key'
+          done
           curl -fsS http://127.0.0.1:3000/ | grep -q '<title>ShopAI Assistant</title>'
+          curl -fsSI http://127.0.0.1:3000/ | grep -qi '^content-security-policy:.*connect-src'
       - if: failure()
         run: docker compose logs --no-color
       - if: always()

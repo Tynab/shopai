@@ -37,4 +37,10 @@ lib/          gọi API, logic giỏ hàng, định dạng tiền, hook
 tests/        test Vitest
 ```
 
-Giỏ hàng lưu trong `localStorage` của trình duyệt và được cập nhật giá, tồn kho mỗi lần tải danh sách sản phẩm.
+## Ghi chú
+
+- Giỏ hàng lưu trong `localStorage`, đồng bộ giữa các tab, được kiểm tra lại từng trường khi đọc và cập nhật giá, tồn kho mỗi lần tải danh sách sản phẩm. Khi backend báo hết hàng (409) hoặc sản phẩm không còn (404), giỏ tự lấy lại tồn kho mới.
+- Mỗi lần bấm "Đặt hàng" gửi kèm `Idempotency-Key`; bấm lại sau lỗi mạng với cùng giỏ và thông tin sẽ nhận lại đơn cũ thay vì tạo đơn trùng.
+- Giỏ hàng và hộp chi tiết sản phẩm là modal đúng chuẩn: nhận focus khi mở, giữ phím Tab bên trong, Esc để đóng, trả focus về chỗ cũ.
+- Bản production gửi Content-Security-Policy chỉ cho phép gọi tới chính trang và `NEXT_PUBLIC_API_BASE_URL`; đổi địa chỉ backend thì phải build lại.
+- Màu cam thương hiệu `#c93a1d` đạt tương phản 4.5:1 (WCAG AA) cho chữ và nút.

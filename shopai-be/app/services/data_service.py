@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import psycopg
 from psycopg.rows import dict_row
@@ -22,8 +23,10 @@ logger = logging.getLogger(__name__)
 
 ALL_CATEGORIES = "Tất cả"
 NEW_ORDER_STATUS = "Chờ xác nhận"
-# Khóa tư vấn (advisory lock) để hai đơn tạo cùng lúc không lấy trùng mã ODxxxx.
-_ORDER_ID_LOCK_KEY = 7_423_001
+CANCELLED_STATUS = "Đã hủy"
+# Dọn đơn quá hạn giữ hàng tối đa mỗi phút một lần trên mỗi tiến trình khi đọc danh sách sản phẩm.
+_EXPIRE_INTERVAL_SECONDS = 60
+_last_expire_check = 0.0
 
 PRODUCT_COLUMNS = """
   id, name, slug, description, price, original_price, category, rating,
@@ -57,6 +60,10 @@ class OutOfStockError(OrderError):
     pass
 
 
+class IdempotencyConflictError(OrderError):
+    pass
+
+
 _pool: ConnectionPool | None = None
 _pool_lock = threading.Lock()
 
@@ -79,6 +86,8 @@ def _conninfo() -> str:
         params["password"] = settings.db_password
     if settings.db_sslmode:
         params["sslmode"] = settings.db_sslmode
+    if settings.db_sslrootcert:
+        params["sslrootcert"] = settings.db_sslrootcert
     return psycopg.conninfo.make_conninfo(**params)
 
 
@@ -90,7 +99,9 @@ def _get_pool() -> ConnectionPool:
                 _conninfo(),
                 min_size=0,
                 max_size=get_settings().db_pool_max_size,
-                kwargs={"row_factory": dict_row},
+                # prepare_threshold=None: không dùng prepared statement phía server, bắt buộc khi đi qua
+                # pooler ở chế độ transaction (Supabase Supavisor cổng 6543, PgBouncer).
+                kwargs={"row_factory": dict_row, "prepare_threshold": None},
                 timeout=10,
                 check=ConnectionPool.check_connection,
                 open=True,
@@ -172,6 +183,7 @@ def list_products(
     max_price: int | None = None,
     sort: ProductSort = ProductSort.POPULAR,
 ) -> list[dict]:
+    _maybe_expire_orders()
     if not postgres_enabled():
         with mock_data.LOCK:
             products = [dict(product) for product in mock_data.PRODUCTS]
@@ -263,8 +275,7 @@ def get_order(order_id: str) -> dict | None:
             """
             select id, customer_name, phone, address, status, total_amount, created_at
             from public.orders
-            where upper(id) = upper(%s)
-            limit 1
+            where id = upper(%s)
             """,
             (order_id,),
         ).fetchone()
@@ -273,19 +284,130 @@ def get_order(order_id: str) -> dict | None:
         return _normalize_order(order, _get_order_items(conn, order["id"]))
 
 
-def _merge_items(payload: CreateOrderRequest) -> dict[str, int]:
-    """Gộp các dòng trùng sản phẩm (bảng order_items có unique (order_id, product_id))."""
-    merged: dict[str, int] = {}
-    for item in payload.items:
-        merged[item.product_id] = merged.get(item.product_id, 0) + item.quantity
-    return merged
+def _hold_until() -> datetime | None:
+    hours = get_settings().order_hold_hours
+    return datetime.now(UTC) + timedelta(hours=hours) if hours > 0 else None
 
 
-def create_order(payload: CreateOrderRequest) -> dict:
+def _maybe_expire_orders() -> None:
+    global _last_expire_check
+    now = time.monotonic()
+    if now - _last_expire_check < _EXPIRE_INTERVAL_SECONDS:
+        return
+    _last_expire_check = now
+    try:
+        expire_orders()
+    except Exception:  # noqa: BLE001 - không để việc dọn đơn làm hỏng request đọc
+        logger.exception("Expiring stale orders failed")
+
+
+def expire_orders() -> int:
+    """Hủy đơn 'Chờ xác nhận' quá hạn giữ hàng và trả tồn kho. Trả về số đơn đã hủy."""
     if not postgres_enabled():
-        return _create_mock_order(payload)
+        now = datetime.now(UTC)
+        expired = 0
+        with mock_data.LOCK:
+            for order in mock_data.ORDERS:
+                expires_at = order.get("expires_at")
+                if order["status"] == NEW_ORDER_STATUS and expires_at and expires_at < now:
+                    order["status"] = CANCELLED_STATUS
+                    for item in order["items"]:
+                        product = mock_data.get_product(item["product_id"])
+                        if product:
+                            product["stock"] += item["quantity"]
+                            product["sold_count"] = max(0, product["sold_count"] - item["quantity"])
+                    expired += 1
+        return expired
 
-    quantities = _merge_items(payload)
+    with connect() as conn, conn.transaction():
+        rows = conn.execute(
+            """
+            with expired as (
+              update public.orders
+              set status = %(cancelled)s
+              where status = %(pending)s and expires_at is not null and expires_at < now()
+              returning id
+            ),
+            released as (
+              select oi.product_id, sum(oi.quantity)::integer as quantity
+              from public.order_items oi
+              join expired e on e.id = oi.order_id
+              group by oi.product_id
+            ),
+            restocked as (
+              update public.products p
+              set stock = p.stock + r.quantity,
+                  sold_count = greatest(p.sold_count - r.quantity, 0),
+                  updated_at = now()
+              from released r
+              where p.id = r.product_id
+              returning p.id
+            )
+            select (select count(*) from expired) as expired, (select count(*) from restocked) as restocked
+            """,
+            {"cancelled": CANCELLED_STATUS, "pending": NEW_ORDER_STATUS},
+        ).fetchone()
+    if rows["expired"]:
+        logger.info("Expired %s pending orders", rows["expired"])
+    return rows["expired"]
+
+
+def _phone_matches(order: dict, phone: str) -> bool:
+    return order["phone"] == phone
+
+
+def find_order_for_customer(order_id: str, phone: str) -> dict | None:
+    """Đơn đầy đủ thông tin chỉ khi số điện thoại khớp; sai số hay sai mã đều trả None như nhau."""
+    order = get_order(order_id)
+    if order is None or not _phone_matches(order, phone):
+        return None
+    return order
+
+
+def _existing_idempotent_order(conn: psycopg.Connection, key: str, phone: str) -> dict | None:
+    row = conn.execute(
+        """
+        select id, customer_name, phone, address, status, total_amount, created_at
+        from public.orders where idempotency_key = %s
+        """,
+        (key,),
+    ).fetchone()
+    if row is None:
+        return None
+    if not _phone_matches(row, phone):
+        raise IdempotencyConflictError("Mã chống gửi trùng này đã dùng cho một đơn khác")
+    return _normalize_order(row, _get_order_items(conn, row["id"]))
+
+
+def create_order(payload: CreateOrderRequest, idempotency_key: str | None = None) -> tuple[dict, bool]:
+    """Tạo đơn. Trả về (đơn, True nếu vừa tạo / False nếu là đơn đã tạo trước đó với cùng idempotency key)."""
+    _maybe_expire_orders()
+    if not postgres_enabled():
+        return _create_mock_order(payload, idempotency_key)
+
+    if idempotency_key:
+        with connect() as conn:
+            existing = _existing_idempotent_order(conn, idempotency_key, payload.phone)
+        if existing:
+            return existing, False
+
+    quantities = payload.merged_quantities()
+    try:
+        return _create_postgres_order(payload, quantities, idempotency_key), True
+    except psycopg.errors.UniqueViolation:
+        # Hai request cùng idempotency key chạy song song: request kia đã tạo đơn trước.
+        if not idempotency_key:
+            raise
+        with connect() as conn:
+            existing = _existing_idempotent_order(conn, idempotency_key, payload.phone)
+        if existing is None:
+            raise
+        return existing, False
+
+
+def _create_postgres_order(
+    payload: CreateOrderRequest, quantities: dict[str, int], idempotency_key: str | None
+) -> dict:
     with connect() as conn, conn.transaction():
         order_items = []
         # Sắp theo mã để hai đơn cùng lúc luôn khóa các dòng sản phẩm theo cùng thứ tự (tránh deadlock).
@@ -319,27 +441,21 @@ def create_order(payload: CreateOrderRequest) -> dict:
             )
 
         total_amount = sum(item["price"] * item["quantity"] for item in order_items)
-        conn.execute("select pg_advisory_xact_lock(%s)", (_ORDER_ID_LOCK_KEY,))
-        next_number = conn.execute(
-            """
-            select coalesce(max((substring(id from '^OD([0-9]+)$'))::integer), 1000) + 1 as next_number
-            from public.orders
-            where id ~ '^OD[0-9]+$'
-            """
-        ).fetchone()["next_number"]
         order = conn.execute(
             """
-            insert into public.orders (id, customer_name, phone, address, status, total_amount)
-            values (%s, %s, %s, %s, %s, %s)
+            insert into public.orders
+              (id, customer_name, phone, address, status, total_amount, idempotency_key, expires_at)
+            values ('OD' || nextval('public.order_number_seq'), %s, %s, %s, %s, %s, %s, %s)
             returning id, customer_name, phone, address, status, total_amount, created_at
             """,
             (
-                f"OD{next_number}",
                 payload.customer_name,
                 payload.phone,
                 payload.address,
                 NEW_ORDER_STATUS,
                 total_amount,
+                idempotency_key,
+                _hold_until(),
             ),
         ).fetchone()
         with conn.cursor() as cur:
@@ -353,9 +469,16 @@ def create_order(payload: CreateOrderRequest) -> dict:
         return _normalize_order(order, order_items)
 
 
-def _create_mock_order(payload: CreateOrderRequest) -> dict:
-    quantities = _merge_items(payload)
+def _create_mock_order(payload: CreateOrderRequest, idempotency_key: str | None) -> tuple[dict, bool]:
+    quantities = payload.merged_quantities()
     with mock_data.LOCK:
+        if idempotency_key:
+            existing = next((o for o in mock_data.ORDERS if o.get("idempotency_key") == idempotency_key), None)
+            if existing:
+                if not _phone_matches(existing, payload.phone):
+                    raise IdempotencyConflictError("Mã chống gửi trùng này đã dùng cho một đơn khác")
+                return _normalize_order(existing, existing["items"]), False
+
         products = []
         for product_id, quantity in quantities.items():
             product = next((p for p in mock_data.PRODUCTS if p["id"] == product_id), None)
@@ -388,6 +511,8 @@ def _create_mock_order(payload: CreateOrderRequest) -> dict:
             "total_amount": sum(item["price"] * item["quantity"] for item in order_items),
             "items": order_items,
             "created_at": datetime.now(UTC).isoformat(),
+            "idempotency_key": idempotency_key,
+            "expires_at": _hold_until(),
         }
         mock_data.ORDERS.append(order)
-        return _normalize_order(order, order_items)
+        return _normalize_order(order, order_items), True

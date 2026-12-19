@@ -1,4 +1,4 @@
-import type { ChatMode, ChatResponse, CreateOrderPayload, Order, ProductListResponse, ProductQuery } from "./types";
+import type { ChatMode, ChatResponse, CreateOrderPayload, Order, Product, ProductListResponse, ProductQuery } from "./types";
 
 export const API_BASE_URL = (process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000").replace(/\/+$/, "");
 export const ALL_CATEGORIES = "Tất cả";
@@ -31,37 +31,70 @@ export function errorMessageFrom(body: unknown, status: number): string {
   return `Yêu cầu thất bại (mã ${status})`;
 }
 
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
-
-  let response: Response;
-  try {
-    response = await fetch(`${API_BASE_URL}${path}`, {
-      ...options,
-      signal,
-      headers: {
-        ...(options.body ? { "Content-Type": "application/json" } : {}),
-        ...options.headers
-      }
-    });
-  } catch (error) {
-    if (options.signal?.aborted) throw error;
-    if (timeout.aborted) throw new ApiError("Máy chủ phản hồi quá lâu, thử lại sau nhé.", 0);
-    throw new ApiError(`Không kết nối được tới máy chủ (${API_BASE_URL}).`, 0);
-  }
-
-  if (!response.ok) {
-    let body: unknown = null;
-    try {
-      body = await response.json();
-    } catch {
-      // body không phải JSON
+/**
+ * Gộp signal của người gọi với timeout. AbortSignal.any chỉ có từ Safari 17.4,
+ * nên tự ghép bằng AbortController khi trình duyệt chưa hỗ trợ.
+ */
+export function withTimeout(signal: AbortSignal | undefined, timeoutMs: number) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new DOMException("Request timed out", "TimeoutError"));
+  }, timeoutMs);
+  const forward = () => controller.abort(signal?.reason);
+  if (signal?.aborted) forward();
+  else signal?.addEventListener("abort", forward, { once: true });
+  return {
+    signal: controller.signal,
+    timedOut: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", forward);
     }
-    throw new ApiError(errorMessageFrom(body, response.status), response.status);
-  }
+  };
+}
 
-  return (await response.json()) as T;
+async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const { signal, timedOut, cleanup } = withTimeout(options.signal ?? undefined, REQUEST_TIMEOUT_MS);
+
+  try {
+    let response: Response;
+    try {
+      response = await fetch(`${API_BASE_URL}${path}`, {
+        ...options,
+        signal,
+        headers: {
+          ...(options.body ? { "Content-Type": "application/json" } : {}),
+          ...options.headers
+        }
+      });
+    } catch (error) {
+      if (options.signal?.aborted) throw error;
+      if (timedOut()) throw new ApiError("Máy chủ phản hồi quá lâu, thử lại sau nhé.", 0);
+      throw new ApiError(`Không kết nối được tới máy chủ (${API_BASE_URL}).`, 0);
+    }
+
+    if (!response.ok) {
+      let body: unknown = null;
+      try {
+        body = await response.json();
+      } catch {
+        // body không phải JSON
+      }
+      throw new ApiError(errorMessageFrom(body, response.status), response.status);
+    }
+
+    try {
+      return (await response.json()) as T;
+    } catch (error) {
+      if (options.signal?.aborted) throw error;
+      if (timedOut()) throw new ApiError("Máy chủ phản hồi quá lâu, thử lại sau nhé.", 0);
+      throw new ApiError("Máy chủ trả về dữ liệu không hợp lệ.", response.status);
+    }
+  } finally {
+    cleanup();
+  }
 }
 
 export function productQueryString({ search, category, maxPrice, sort }: ProductQuery): string {
@@ -78,10 +111,16 @@ export function getProducts(query: ProductQuery, signal?: AbortSignal) {
   return request<ProductListResponse>(`/api/products${productQueryString(query)}`, { signal });
 }
 
-export function createOrder(payload: CreateOrderPayload) {
+export function getProduct(productId: string, signal?: AbortSignal) {
+  return request<Product>(`/api/products/${encodeURIComponent(productId)}`, { signal });
+}
+
+/** idempotencyKey: giữ nguyên khi bấm đặt lại sau lỗi mạng để không tạo đơn trùng. */
+export function createOrder(payload: CreateOrderPayload, idempotencyKey?: string) {
   return request<Order>("/api/orders", {
     method: "POST",
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
+    headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined
   });
 }
 

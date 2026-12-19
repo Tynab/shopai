@@ -1,16 +1,26 @@
 "use client";
 
 import { Filter, RotateCcw, Search, ShoppingCart, SlidersHorizontal, Sparkles, Truck, X } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { CartDrawer } from "@/components/cart-drawer";
 import { ChatWidget } from "@/components/chat-widget";
 import { ProductCard } from "@/components/product-card";
 import { ProductDialog } from "@/components/product-dialog";
-import { ALL_CATEGORIES, errorText, getProducts } from "@/lib/api";
-import { addItem, cartQuantity, cartTotal, loadCart, refreshItems, removeItem, saveCart, setQuantity } from "@/lib/cart";
+import { ALL_CATEGORIES, ApiError, errorText, getProduct, getProducts } from "@/lib/api";
+import {
+  CART_STORAGE_KEY,
+  addItem,
+  cartQuantity,
+  cartTotal,
+  loadCart,
+  refreshItems,
+  removeItem,
+  removeOrdered,
+  saveCart,
+  setQuantity
+} from "@/lib/cart";
 import { formatVnd } from "@/lib/format";
-import type { CartItem, Order, Product, ProductSort } from "@/lib/types";
-import { useDebouncedValue } from "@/lib/use-debounced-value";
+import type { CartItem, CreateOrderPayload, Order, Product, ProductSort } from "@/lib/types";
 
 type Preset = { label: string; search: string; maxPrice?: number; sort?: ProductSort };
 
@@ -20,6 +30,8 @@ const PRESETS: Preset[] = [
   { label: "Bán chạy", search: "", sort: "popular" },
   { label: "Dưới 200k", search: "", maxPrice: 200_000, sort: "price_asc" }
 ];
+
+const SEARCH_DEBOUNCE_MS = 300;
 
 const SORT_OPTIONS: { value: ProductSort; label: string }[] = [
   { value: "popular", label: "Bán chạy" },
@@ -31,7 +43,10 @@ const SORT_OPTIONS: { value: ProductSort; label: string }[] = [
 export default function HomePage() {
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<string[]>([ALL_CATEGORIES]);
+  // searchInput là chữ đang gõ; search là từ khóa đã áp dụng (sau debounce hoặc ngay khi chọn chip).
+  const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
+  const searchTimer = useRef<number | undefined>(undefined);
   const [category, setCategory] = useState(ALL_CATEGORIES);
   const [maxPrice, setMaxPrice] = useState<number>();
   const [sort, setSort] = useState<ProductSort>("popular");
@@ -44,7 +59,7 @@ export default function HomePage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
-  const debouncedSearch = useDebouncedValue(search, 300);
+  const [cartNotice, setCartNotice] = useState("");
 
   // Giỏ hàng lưu trong localStorage để không mất khi tải lại trang.
   useEffect(() => {
@@ -57,13 +72,24 @@ export default function HomePage() {
     if (cartLoaded) saveCart(cartItems);
   }, [cartItems, cartLoaded]);
 
+  // Đồng bộ giỏ giữa các tab đang mở.
+  useEffect(() => {
+    function handleStorage(event: StorageEvent) {
+      if (event.key === CART_STORAGE_KEY) setCartItems(loadCart());
+    }
+    window.addEventListener("storage", handleStorage);
+    return () => window.removeEventListener("storage", handleStorage);
+  }, []);
+
+  useEffect(() => () => window.clearTimeout(searchTimer.current), []);
+
   useEffect(() => {
     const controller = new AbortController();
     // eslint-disable-next-line react-hooks/set-state-in-effect -- trạng thái tải đi cùng request
     setLoading(true);
     setError("");
 
-    getProducts({ search: debouncedSearch, category, maxPrice, sort }, controller.signal)
+    getProducts({ search, category, maxPrice, sort }, controller.signal)
       .then((response) => {
         setProducts(response.products);
         setCategories(response.categories);
@@ -78,12 +104,25 @@ export default function HomePage() {
       });
 
     return () => controller.abort();
-  }, [debouncedSearch, category, maxPrice, sort, reloadKey]);
+  }, [search, category, maxPrice, sort, reloadKey]);
 
   const handleAddToCart = useCallback((product: Product) => {
     setCartItems((current) => addItem(current, product));
     setCartOpen(true);
   }, []);
+
+  function applySearchNow(value: string) {
+    window.clearTimeout(searchTimer.current);
+    setSearchInput(value);
+    setSearch(value);
+  }
+
+  function handleSearchInput(value: string) {
+    setSearchInput(value);
+    setActivePreset(undefined);
+    window.clearTimeout(searchTimer.current);
+    searchTimer.current = window.setTimeout(() => setSearch(value), SEARCH_DEBOUNCE_MS);
+  }
 
   function applyPreset(preset: Preset) {
     if (activePreset === preset.label) {
@@ -91,7 +130,7 @@ export default function HomePage() {
       return;
     }
     setActivePreset(preset.label);
-    setSearch(preset.search);
+    applySearchNow(preset.search);
     setMaxPrice(preset.maxPrice);
     setSort(preset.sort ?? "popular");
     setCategory(ALL_CATEGORIES);
@@ -99,25 +138,45 @@ export default function HomePage() {
 
   function clearFilters() {
     setActivePreset(undefined);
-    setSearch("");
+    applySearchNow("");
     setMaxPrice(undefined);
     setSort("popular");
     setCategory(ALL_CATEGORIES);
   }
 
-  function handleOrderCreated(order: Order) {
+  function handleOrderCreated(order: Order, ordered: CreateOrderPayload["items"]) {
     setLastOrder(order);
-    setCartItems([]);
+    setCartNotice("");
+    setCartItems((current) => removeOrdered(current, ordered));
     // Tải lại để thấy tồn kho mới sau khi đặt.
     setReloadKey((key) => key + 1);
   }
 
+  // Backend báo hết hàng / sản phẩm không còn: lấy lại từng sản phẩm trong giỏ.
+  async function handleStockChanged() {
+    const results = await Promise.allSettled(cartItems.map((item) => getProduct(item.product.id)));
+    const fresh: Product[] = [];
+    const removed: string[] = [];
+    results.forEach((result, index) => {
+      if (result.status === "fulfilled") fresh.push(result.value);
+      else if (result.reason instanceof ApiError && result.reason.status === 404) removed.push(cartItems[index].product.id);
+    });
+    setCartItems((current) => {
+      const next = refreshItems(current, fresh, removed);
+      if (next !== current) setCartNotice("Giỏ hàng vừa được cập nhật theo tồn kho mới, bạn kiểm tra lại trước khi đặt.");
+      return next;
+    });
+    setReloadKey((key) => key + 1);
+  }
+
   const quantity = cartQuantity(cartItems);
-  const hasFilters = Boolean(search || maxPrice !== undefined || category !== ALL_CATEGORIES || sort !== "popular");
+  // Khi hộp thoại hoặc giỏ hàng mở, phần còn lại của trang không nhận focus hay click.
+  const overlayOpen = cartOpen || selectedProduct !== null;
+  const hasFilters = Boolean(searchInput || maxPrice !== undefined || category !== ALL_CATEGORIES || sort !== "popular");
 
   return (
     <main className="min-h-screen bg-brand-soft pb-24">
-      <header className="sticky top-0 z-20 border-b border-orange-200 bg-white/95 backdrop-blur">
+      <header inert={overlayOpen} className="sticky top-0 z-20 border-b border-orange-200 bg-white/95 backdrop-blur">
         <div className="mx-auto flex max-w-7xl flex-col gap-4 px-4 py-4 lg:flex-row lg:items-center lg:justify-between">
           <div className="flex items-center justify-between gap-4">
             <div>
@@ -146,12 +205,9 @@ export default function HomePage() {
               <input
                 type="search"
                 className="h-11 w-full rounded-md border border-slate-200 bg-slate-50 pl-10 pr-3 text-base outline-none focus:border-brand-orange focus:bg-white sm:text-sm"
-                value={search}
+                value={searchInput}
                 maxLength={100}
-                onChange={(event) => {
-                  setSearch(event.target.value);
-                  setActivePreset(undefined);
-                }}
+                onChange={(event) => handleSearchInput(event.target.value)}
                 placeholder="Tìm tai nghe, balo, mỹ phẩm..."
               />
             </label>
@@ -167,7 +223,7 @@ export default function HomePage() {
         </div>
       </header>
 
-      <section className="border-b border-slate-200 bg-white">
+      <section inert={overlayOpen} className="border-b border-slate-200 bg-white">
         <div className="mx-auto grid max-w-7xl gap-6 px-4 py-6 lg:grid-cols-[1.3fr_0.7fr] lg:items-center">
           <div>
             <div className="mb-4 inline-flex items-center gap-2 rounded-md bg-orange-50 px-3 py-2 text-sm font-semibold text-brand-orange">
@@ -217,7 +273,7 @@ export default function HomePage() {
         </div>
       </section>
 
-      <section className="mx-auto max-w-7xl px-4 py-6">
+      <section inert={overlayOpen} className="mx-auto max-w-7xl px-4 py-6">
         {lastOrder ? (
           <div
             role="status"
@@ -356,8 +412,12 @@ export default function HomePage() {
         onUpdateQuantity={(productId, nextQuantity) => setCartItems((current) => setQuantity(current, productId, nextQuantity))}
         onRemove={(productId) => setCartItems((current) => removeItem(current, productId))}
         onOrderCreated={handleOrderCreated}
+        onStockChanged={() => void handleStockChanged()}
+        notice={cartNotice}
       />
-      <ChatWidget />
+      <div inert={overlayOpen}>
+        <ChatWidget />
+      </div>
     </main>
   );
 }

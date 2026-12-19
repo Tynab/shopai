@@ -32,6 +32,9 @@ export function ChatWidget() {
   const [usingFallback, setUsingFallback] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const launcherRef = useRef<HTMLButtonElement>(null);
+  // Chỉ đưa focus khi người dùng tự mở/đóng, không phải khi tự mở lúc tải trang.
+  const focusOnToggle = useRef(false);
   // Bỏ qua câu trả lời đến muộn sau khi người dùng đã đổi chế độ.
   const sessionRef = useRef(0);
 
@@ -44,11 +47,25 @@ export function ChatWidget() {
     listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: "smooth" });
   }, [messages, loading, open]);
 
+  useEffect(() => {
+    if (!focusOnToggle.current) return;
+    focusOnToggle.current = false;
+    if (open) inputRef.current?.focus();
+    else launcherRef.current?.focus();
+  }, [open]);
+
+  function toggle(next: boolean) {
+    focusOnToggle.current = true;
+    setOpen(next);
+  }
+
   async function submitMessage(message: string) {
     const trimmed = message.trim();
     if (!trimmed || loading) return;
 
     const session = sessionRef.current;
+    // Trên điện thoại, focus lại ô nhập sau khi bấm câu gợi ý sẽ bật bàn phím ảo không cần thiết.
+    const refocus = document.activeElement === inputRef.current;
     setMessages((current) => [...current, { role: "user", content: trimmed }]);
     setInput("");
     setLoading(true);
@@ -68,7 +85,7 @@ export function ChatWidget() {
     } finally {
       if (session === sessionRef.current) {
         setLoading(false);
-        inputRef.current?.focus();
+        if (refocus) inputRef.current?.focus();
       }
     }
   }
@@ -84,15 +101,17 @@ export function ChatWidget() {
     setMode(nextMode);
     setConversationId(undefined);
     setLoading(false);
+    setUsingFallback(false);
     setMessages([{ role: "assistant", content: GREETINGS[nextMode] }]);
   }
 
   if (!open) {
     return (
       <button
+        ref={launcherRef}
         type="button"
-        className="fixed bottom-5 right-5 z-30 inline-flex h-14 w-14 items-center justify-center rounded-full bg-brand-orange text-white shadow-panel transition hover:bg-orange-600"
-        onClick={() => setOpen(true)}
+        className="fixed bottom-5 right-5 z-30 inline-flex h-14 w-14 items-center justify-center rounded-full bg-brand-orange text-white shadow-panel transition hover:bg-brand-orange-dark"
+        onClick={() => toggle(true)}
         aria-label="Mở chat hỗ trợ"
       >
         <MessageCircle className="h-6 w-6" />
@@ -103,6 +122,9 @@ export function ChatWidget() {
   return (
     <section
       aria-label="Chat hỗ trợ khách hàng"
+      onKeyDown={(event) => {
+        if (event.key === "Escape") toggle(false);
+      }}
       className="fixed bottom-4 right-4 z-30 flex h-[min(620px,calc(100dvh-32px))] w-[min(392px,calc(100vw-32px))] flex-col overflow-hidden rounded-lg border border-slate-200 bg-white shadow-panel"
     >
       <header className="flex h-16 shrink-0 items-center justify-between border-b border-slate-200 bg-brand-ink px-4 text-white">
@@ -121,7 +143,7 @@ export function ChatWidget() {
         <button
           type="button"
           className="rounded-md p-2 text-slate-300 hover:bg-white/10 hover:text-white"
-          onClick={() => setOpen(false)}
+          onClick={() => toggle(false)}
           aria-label="Đóng chat"
         >
           <X className="h-5 w-5" />

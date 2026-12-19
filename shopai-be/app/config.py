@@ -40,9 +40,11 @@ def _list(name: str, default: str) -> list[str]:
 class Settings:
     openai_api_key: str = ""
     openai_model: str = "gpt-5-mini"
-    openai_timeout: float = 30.0
+    openai_timeout: float = 15.0
     openai_reasoning_effort: str = ""
     openai_max_output_tokens: int = 2000
+    openai_max_concurrent: int = 8
+    openai_max_calls_per_minute: int = 60
 
     frontend_origins: list[str] = field(default_factory=list)
 
@@ -52,7 +54,14 @@ class Settings:
     db_password: str = ""
     db_database: str = ""
     db_sslmode: str = "require"
+    db_sslrootcert: str = ""
     db_pool_max_size: int = 5
+
+    order_max_quantity_per_product: int = 10
+    order_max_total_quantity: int = 30
+    order_hold_hours: float = 24.0
+    order_rate_limit_per_hour: int = 10
+    order_lookup_rate_limit_per_minute: int = 10
 
     chat_history_limit: int = 20
     chat_max_conversations: int = 1000
@@ -73,9 +82,11 @@ def get_settings() -> Settings:
     return Settings(
         openai_api_key=os.getenv("OPENAI_API_KEY", "").strip(),
         openai_model=os.getenv("OPENAI_MODEL", "").strip() or "gpt-5-mini",
-        openai_timeout=_float("OPENAI_TIMEOUT_SECONDS", 30.0),
+        openai_timeout=_float("OPENAI_TIMEOUT_SECONDS", 15.0),
         openai_reasoning_effort=os.getenv("OPENAI_REASONING_EFFORT", "").strip(),
         openai_max_output_tokens=_int("OPENAI_MAX_OUTPUT_TOKENS", 2000),
+        openai_max_concurrent=_int("OPENAI_MAX_CONCURRENT", 8),
+        openai_max_calls_per_minute=_int("OPENAI_MAX_CALLS_PER_MINUTE", 60),
         frontend_origins=_list("FRONTEND_ORIGIN", "http://localhost:3000,http://127.0.0.1:3000"),
         db_host=os.getenv("DB_HOST", "").strip(),
         db_port=_int("DB_PORT", 5432),
@@ -83,7 +94,13 @@ def get_settings() -> Settings:
         db_password=os.getenv("DB_PASSWORD", ""),
         db_database=os.getenv("DB_DATABASE", "").strip(),
         db_sslmode=os.getenv("DB_SSLMODE", "require").strip(),
+        db_sslrootcert=os.getenv("DB_SSLROOTCERT", "").strip(),
         db_pool_max_size=_int("DB_POOL_MAX_SIZE", 5),
+        order_max_quantity_per_product=_int("ORDER_MAX_QUANTITY_PER_PRODUCT", 10),
+        order_max_total_quantity=_int("ORDER_MAX_TOTAL_QUANTITY", 30),
+        order_hold_hours=_float("ORDER_HOLD_HOURS", 24.0),
+        order_rate_limit_per_hour=_int("ORDER_RATE_LIMIT_PER_HOUR", 10),
+        order_lookup_rate_limit_per_minute=_int("ORDER_LOOKUP_RATE_LIMIT_PER_MINUTE", 10),
         chat_history_limit=_int("CHAT_HISTORY_LIMIT", 20),
         chat_max_conversations=_int("CHAT_MAX_CONVERSATIONS", 1000),
         chat_rate_limit_per_minute=_int("CHAT_RATE_LIMIT_PER_MINUTE", 20),

@@ -1,6 +1,6 @@
 [project]
 name = "shopai-be"
-version = "1.0.0"
+version = "1.1.0"
 description = "FastAPI backend cho ShopAI: sản phẩm, đơn hàng và bot chăm sóc khách hàng."
 requires-python = ">=3.11"
 
