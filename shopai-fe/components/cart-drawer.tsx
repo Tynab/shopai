@@ -1,12 +1,23 @@
 "use client";
 
 import { Minus, Plus, ShoppingBag, Trash2, X } from "lucide-react";
-import { FormEvent, useState } from "react";
-import { createOrder, errorText } from "@/lib/api";
-import { type CheckoutForm, cartTotal, MAX_QUANTITY, normalizePhone, validateCheckout } from "@/lib/cart";
+import { FormEvent, useRef, useState } from "react";
+import { ApiError, createOrder, errorText } from "@/lib/api";
+import {
+  type CheckoutForm,
+  cartQuantity,
+  cartTotal,
+  MAX_QUANTITY,
+  MAX_TOTAL_QUANTITY,
+  maxQuantity,
+  newIdempotencyKey,
+  normalizePhone,
+  validateCheckout
+} from "@/lib/cart";
 import { formatVnd } from "@/lib/format";
-import type { CartItem, Order } from "@/lib/types";
-import { useEscapeKey } from "@/lib/use-escape-key";
+import { sizedImage } from "@/lib/image";
+import type { CartItem, CreateOrderPayload, Order } from "@/lib/types";
+import { useModal } from "@/lib/use-modal";
 
 type CartDrawerProps = {
   open: boolean;
@@ -14,21 +25,47 @@ type CartDrawerProps = {
   onClose: () => void;
   onUpdateQuantity: (productId: string, quantity: number) => void;
   onRemove: (productId: string) => void;
-  onOrderCreated: (order: Order) => void;
+  onOrderCreated: (order: Order, ordered: CreateOrderPayload["items"]) => void;
+  /** Gọi khi backend báo hết hàng hoặc sản phẩm không còn, để cập nhật lại giỏ. */
+  onStockChanged?: () => void;
+  /** Thông báo khi giỏ vừa được cập nhật theo tồn kho mới. */
+  notice?: string;
 };
+
+const FREE_SHIPPING_FROM = 499_000;
 
 const EMPTY_FORM: CheckoutForm = { customerName: "", phone: "", address: "" };
 const FIELD_CLASS =
   "w-full rounded-md border bg-white px-3 text-base outline-none focus:border-brand-orange sm:text-sm aria-[invalid=true]:border-rose-400";
 
-export function CartDrawer({ open, items, onClose, onUpdateQuantity, onRemove, onOrderCreated }: CartDrawerProps) {
+export function CartDrawer({
+  open,
+  items,
+  onClose,
+  onUpdateQuantity,
+  onRemove,
+  onOrderCreated,
+  onStockChanged,
+  notice
+}: CartDrawerProps) {
   const [form, setForm] = useState<CheckoutForm>(EMPTY_FORM);
   const [touched, setTouched] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
-  useEscapeKey(open, onClose);
+  const asideRef = useRef<HTMLElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  // Cùng giỏ + cùng thông tin thì dùng lại mã chống gửi trùng: bấm đặt lại sau lỗi mạng không tạo đơn thứ hai.
+  const attemptRef = useRef<{ signature: string; key: string } | null>(null);
+
+  // Không cho đóng giỏ khi đang gửi đơn, để giỏ không bị sửa giữa chừng.
+  const handleClose = () => {
+    if (!submitting) onClose();
+  };
+  useModal(asideRef, open, handleClose, closeRef);
 
   const total = cartTotal(items);
+  const totalQuantity = cartQuantity(items);
+  const tooMany = totalQuantity > MAX_TOTAL_QUANTITY;
   const fieldErrors = touched ? validateCheckout(form) : {};
 
   function update(field: keyof CheckoutForm, value: string) {
@@ -37,24 +74,34 @@ export function CartDrawer({ open, items, onClose, onUpdateQuantity, onRemove, o
 
   async function handleCheckout(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!items.length || submitting) return;
+    if (!items.length || submitting || tooMany) return;
     setTouched(true);
     if (Object.keys(validateCheckout(form)).length) return;
+
+    const payload: CreateOrderPayload = {
+      customer_name: form.customerName.trim(),
+      phone: normalizePhone(form.phone),
+      address: form.address.trim(),
+      items: items.map((item) => ({ product_id: item.product.id, quantity: item.quantity }))
+    };
+    const signature = JSON.stringify(payload);
+    if (attemptRef.current?.signature !== signature) {
+      attemptRef.current = { signature, key: newIdempotencyKey() };
+    }
 
     setSubmitting(true);
     setError("");
     try {
-      const order = await createOrder({
-        customer_name: form.customerName.trim(),
-        phone: normalizePhone(form.phone),
-        address: form.address.trim(),
-        items: items.map((item) => ({ product_id: item.product.id, quantity: item.quantity }))
-      });
-      onOrderCreated(order);
+      const order = await createOrder(payload, attemptRef.current.key);
+      attemptRef.current = null;
+      onOrderCreated(order, payload.items);
       setTouched(false);
       onClose();
     } catch (checkoutError) {
       setError(errorText(checkoutError, "Không thể tạo đơn hàng"));
+      if (checkoutError instanceof ApiError && (checkoutError.status === 404 || checkoutError.status === 409)) {
+        onStockChanged?.();
+      }
     } finally {
       setSubmitting(false);
     }
@@ -64,9 +111,11 @@ export function CartDrawer({ open, items, onClose, onUpdateQuantity, onRemove, o
     <div className={`fixed inset-0 z-40 ${open ? "pointer-events-auto" : "pointer-events-none"}`} aria-hidden={!open}>
       <div
         className={`absolute inset-0 bg-slate-950/30 transition-opacity ${open ? "opacity-100" : "opacity-0"}`}
-        onClick={onClose}
+        onClick={handleClose}
       />
       <aside
+        ref={asideRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby="cart-title"
@@ -83,9 +132,11 @@ export function CartDrawer({ open, items, onClose, onUpdateQuantity, onRemove, o
             </h2>
           </div>
           <button
+            ref={closeRef}
             type="button"
-            className="rounded-md p-2 text-slate-500 hover:bg-slate-100"
-            onClick={onClose}
+            className="rounded-md p-2 text-slate-500 hover:bg-slate-100 disabled:opacity-40"
+            onClick={handleClose}
+            disabled={submitting}
             aria-label="Đóng giỏ hàng"
           >
             <X className="h-5 w-5" />
@@ -97,11 +148,11 @@ export function CartDrawer({ open, items, onClose, onUpdateQuantity, onRemove, o
             {items.length ? (
               <div className="space-y-4">
                 {items.map((item) => {
-                  const atMax = item.quantity >= Math.min(item.product.stock, MAX_QUANTITY);
+                  const atMax = item.quantity >= maxQuantity(item.product);
                   return (
                     <div key={item.product.id} className="flex gap-3 border-b border-slate-100 pb-4">
                       <img
-                        src={item.product.image_url}
+                        src={sizedImage(item.product.image_url, 160)}
                         alt={item.product.name}
                         className="h-20 w-20 rounded-md object-cover"
                       />
@@ -117,7 +168,8 @@ export function CartDrawer({ open, items, onClose, onUpdateQuantity, onRemove, o
                           >
                             <Minus className="h-4 w-4" />
                           </button>
-                          <span className="w-8 text-center text-sm font-semibold" aria-label="Số lượng">
+                          <span className="w-8 text-center text-sm font-semibold">
+                            <span className="sr-only">Số lượng: </span>
                             {item.quantity}
                           </span>
                           <button
@@ -138,7 +190,13 @@ export function CartDrawer({ open, items, onClose, onUpdateQuantity, onRemove, o
                             <Trash2 className="h-4 w-4" />
                           </button>
                         </div>
-                        {atMax ? <p className="mt-1 text-xs text-slate-500">Đã đạt số lượng tối đa còn trong kho.</p> : null}
+                        {atMax ? (
+                          <p className="mt-1 text-xs text-slate-500">
+                            {item.quantity >= item.product.stock
+                              ? "Đã đạt số lượng còn trong kho."
+                              : `Mỗi đơn mua tối đa ${MAX_QUANTITY} sản phẩm này.`}
+                          </p>
+                        ) : null}
                       </div>
                     </div>
                   );
@@ -198,19 +256,35 @@ export function CartDrawer({ open, items, onClose, onUpdateQuantity, onRemove, o
           </div>
 
           <footer className="border-t border-slate-200 p-5">
+            {notice ? (
+              <p role="status" className="mb-3 rounded-md bg-sky-50 px-3 py-2 text-sm text-sky-800">
+                {notice}
+              </p>
+            ) : null}
             {error ? (
               <p role="alert" className="mb-3 rounded-md bg-rose-50 px-3 py-2 text-sm text-rose-700">
                 {error}
               </p>
             ) : null}
+            {tooMany ? (
+              <p role="alert" className="mb-3 rounded-md bg-amber-50 px-3 py-2 text-sm text-amber-800">
+                Mỗi đơn tối đa {MAX_TOTAL_QUANTITY} sản phẩm, giỏ đang có {totalQuantity}.
+              </p>
+            ) : null}
+            {items.length ? (
+              <div className="mb-2 flex items-center justify-between text-sm text-slate-500">
+                <span>Phí vận chuyển</span>
+                <span>{total >= FREE_SHIPPING_FROM ? "Miễn phí" : "Tính khi shop xác nhận đơn"}</span>
+              </div>
+            ) : null}
             <div className="mb-4 flex items-center justify-between">
-              <span className="text-sm text-slate-500">Tổng cộng</span>
+              <span className="text-sm text-slate-500">Tạm tính</span>
               <span className="text-xl font-bold text-slate-900">{formatVnd(total)}</span>
             </div>
             <button
               type="submit"
-              className="h-11 w-full rounded-md bg-brand-orange px-4 text-sm font-bold text-white transition hover:bg-orange-600 disabled:cursor-not-allowed disabled:bg-slate-300"
-              disabled={!items.length || submitting}
+              className="h-11 w-full rounded-md bg-brand-orange px-4 text-sm font-bold text-white transition hover:bg-brand-orange-dark disabled:cursor-not-allowed disabled:bg-slate-300"
+              disabled={!items.length || submitting || tooMany}
             >
               {submitting ? "Đang tạo đơn..." : "Đặt hàng"}
             </button>

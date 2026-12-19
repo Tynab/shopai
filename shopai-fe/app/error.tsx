@@ -8,7 +8,7 @@ export default function Error({ reset }: { error: Error & { digest?: string }; r
         <p className="mt-2 text-sm text-slate-600">Trang gặp sự cố ngoài ý muốn. Bạn thử tải lại nhé.</p>
         <button
           type="button"
-          className="mt-4 h-10 rounded-md bg-brand-orange px-4 text-sm font-bold text-white hover:bg-orange-600"
+          className="mt-4 h-10 rounded-md bg-brand-orange px-4 text-sm font-bold text-white hover:bg-brand-orange-dark"
           onClick={reset}
         >
           Thử lại

@@ -3,8 +3,9 @@
 import { X } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { formatVnd } from "@/lib/format";
+import { sizedImage } from "@/lib/image";
 import type { Product } from "@/lib/types";
-import { useEscapeKey } from "@/lib/use-escape-key";
+import { useModal } from "@/lib/use-modal";
 
 type ProductDialogProps = {
   product: Product;
@@ -14,10 +15,10 @@ type ProductDialogProps = {
 
 export function ProductDialog({ product, onClose, onAddToCart }: ProductDialogProps) {
   const closeRef = useRef<HTMLButtonElement>(null);
-  useEscapeKey(true, onClose);
+  const dialogRef = useRef<HTMLElement>(null);
+  useModal(dialogRef, true, onClose, closeRef);
 
   useEffect(() => {
-    closeRef.current?.focus();
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     return () => {
@@ -28,8 +29,9 @@ export function ProductDialog({ product, onClose, onAddToCart }: ProductDialogPr
   const outOfStock = product.stock <= 0;
 
   return (
-    <div className="fixed inset-0 z-30 grid place-items-center bg-slate-950/40 px-4 py-8" onClick={onClose}>
+    <div className="fixed inset-0 z-50 grid place-items-center bg-slate-950/40 px-4 py-8" onClick={onClose}>
       <article
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="product-dialog-title"
@@ -37,7 +39,7 @@ export function ProductDialog({ product, onClose, onAddToCart }: ProductDialogPr
         onClick={(event) => event.stopPropagation()}
       >
         <div className="max-h-[40vh] bg-slate-100 md:max-h-none md:min-h-80">
-          <img src={product.image_url} alt={product.name} className="h-full w-full object-cover" />
+          <img src={sizedImage(product.image_url, 900)} alt={product.name} className="h-full w-full object-cover" />
         </div>
         <div className="flex max-h-[50vh] flex-col overflow-y-auto p-6 md:max-h-[90vh]">
           <div className="flex items-start justify-between gap-4">
@@ -91,7 +93,7 @@ export function ProductDialog({ product, onClose, onAddToCart }: ProductDialogPr
 
           <button
             type="button"
-            className="mt-6 h-12 shrink-0 rounded-md bg-brand-orange px-4 text-sm font-bold text-white hover:bg-orange-600 disabled:cursor-not-allowed disabled:bg-slate-300 md:mt-auto"
+            className="mt-6 h-12 shrink-0 rounded-md bg-brand-orange px-4 text-sm font-bold text-white hover:bg-brand-orange-dark disabled:cursor-not-allowed disabled:bg-slate-300 md:mt-auto"
             onClick={() => onAddToCart(product)}
             disabled={outOfStock}
           >

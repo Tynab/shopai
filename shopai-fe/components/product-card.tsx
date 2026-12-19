@@ -3,6 +3,7 @@
 import { ShoppingCart, Star } from "lucide-react";
 import { memo } from "react";
 import { formatVnd } from "@/lib/format";
+import { sizedImage } from "@/lib/image";
 import type { Product } from "@/lib/types";
 
 type ProductCardProps = {
@@ -29,7 +30,13 @@ export const ProductCard = memo(function ProductCard({ product, onAddToCart, onO
         onClick={() => onOpen(product)}
         aria-label={`Xem chi tiết ${product.name}`}
       >
-        <img src={product.image_url} alt={product.name} loading="lazy" className="h-full w-full object-cover" />
+        <img
+          src={sizedImage(product.image_url, 480)}
+          alt={product.name}
+          loading="lazy"
+          decoding="async"
+          className="h-full w-full object-cover"
+        />
         {discount > 0 ? (
           <span className="absolute left-2 top-2 rounded bg-brand-orange px-2 py-1 text-xs font-semibold text-white">
             -{discount}%
@@ -56,7 +63,7 @@ export const ProductCard = memo(function ProductCard({ product, onAddToCart, onO
           <div className="flex flex-wrap items-end gap-x-2">
             <span className="text-base font-bold text-brand-orange">{formatVnd(product.price)}</span>
             {discount > 0 && product.original_price ? (
-              <span className="text-xs text-slate-400 line-through">{formatVnd(product.original_price)}</span>
+              <span className="text-xs text-slate-500 line-through">{formatVnd(product.original_price)}</span>
             ) : null}
           </div>
 

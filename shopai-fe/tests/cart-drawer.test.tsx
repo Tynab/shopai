@@ -41,7 +41,7 @@ describe("CartDrawer", () => {
     await userEvent.type(screen.getByLabelText("Địa chỉ"), "12 Lê Lợi, Đà Nẵng");
     await userEvent.click(screen.getByRole("button", { name: "Đặt hàng" }));
 
-    expect(onOrderCreated).toHaveBeenCalledWith(order);
+    expect(onOrderCreated).toHaveBeenCalledWith(order, [{ product_id: "p001", quantity: 2 }]);
     const body = JSON.parse(fetchMock.mock.calls[0][1].body);
     expect(body).toEqual({
       customer_name: "Nguyễn An",
